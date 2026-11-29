@@ -11,18 +11,11 @@ library(doParallel)
 library(tidyverse)
 library(rstatix)
 library(writexl)
+library(scales)
 out_dir <- "C:/Users/97245/Nutstore/1/ShinyIO协作组/IO-GeneFusion/BMC Medicine-R3/图和附图/Figure4"
 
 file_meta <- "C:/Users/97245/Nutstore/1/ShinyIO协作组/IO-GeneFusion/BMC Medicine-R3/数据/metafusion_calls.star.tsv"
-fusion_all <- fread(file_meta) |>
-  mutate(
-    Fusion_Class = case_when(
-      inferred_fusion_type %in% c("CodingFusion") ~ "Coding",
-      inferred_fusion_type %in% c("TruncatedCoding", "TruncatedNoncoding") ~ "Truncated",
-      inferred_fusion_type %in% c("ReadThrough", "SameGene", "Intergenic", "NoHeadGene") ~ "Passenger",
-      TRUE ~ ""
-    )
-  )
+fusion_all <- fread(file_meta)
 cohort1 <- fread("C:/Users/97245/Nutstore/1/ShinyIO协作组/IO-GeneFusion/BMC Medicine-R3/数据/cohort_meta_check.csv")
 
 plot_os_by_group <- function(data, 
@@ -1271,56 +1264,41 @@ ggsave(file.path(out_dir, "Figure4E.png"), p, width = 15, height = 7, dpi = 600)
 suppressPackageStartupMessages({
   library(data.table); library(survival); library(ggplot2); library(dplyr)
 })
-standard_sex <- function(x) {
-  x <- toupper(trimws(as.character(x)))
-  x[x %in% c("M", "MALE")]   <- "Male"
-  x[x %in% c("F", "FEMALE")] <- "Female"
-  x[!x %in% c("Male", "Female")] <- NA_character_
-  x
-}
+
 out_dir <- "C:/Users/97245/Nutstore/1/ShinyIO协作组/IO-GeneFusion/BMC Medicine-R3/图和附图/Figure4"
 data_dir <- "C:/Users/97245/Nutstore/1/ShinyIO协作组/IO-GeneFusion/BMC Medicine-R3/数据"
-save_tab <- function(x, file, dir = out_dir)
-  fwrite(x, file.path(dir, paste0(file, ".tsv")), sep = "\t")
-## ---- 0. 参数：要改的东西全在这里 ------------------------------------
-REQ_EXTRA <- c("Stage_ajcc", "Sex", "Age", "purity", "ploidy")
-
 SEQ <- data.table(
-  model = c("Unadjusted",
-            "+ TMB", "+ Tumor Purity", "+ Ploidy","+ HRD score", 
-            "+ Sex", "+ Age (>=60)", "+ Stage"),
-  grp = factor(c("None",
-                 rep("Genomic", 4), rep("Clinical", 3)),
-               levels = c("None", "Genomic", "Clinical")),
-  covs = list(character(0),
-              "TMB", "purity", "ploidy", "HRD", 
-              "Sex", "Age60", "Stage")
+  model = c("Unadjusted", "+ Tumor purity", "+ Ploidy", "+ TMB", "+ HRD score"),
+  grp   = factor(c("None", rep("Genomic", 4)), levels = c("None", "Genomic")),
+  covs  = list(character(0),
+               "purity",
+               c("purity", "ploidy"),
+               c("purity", "ploidy", "TMB"),
+               c("purity", "ploidy", "TMB", "HRD"))
 )
-GRP_COL <- c(None = "grey35", Genomic = "#2E75B6",
-             Clinical = "#B22222")
+GRP_COL <- c(None = "grey35", Genomic = "#2E75B6")
 
-## ---- 1. 读入融合 ----------------------------------------------------
+## ---- 1. fusion calls -------------------------------------------------------
 mf  <- fread(file.path(data_dir, "metafusion_calls.star.tsv"))
 fus <- mf[sample_type %in% c("Tumor", "Tumor_Blood"),
           .(n_calls = uniqueN(Fusion_ID)), by = Sample_ID]
 fus[, `:=`(Sample_ID = substr(Sample_ID, 1, 15), fusion = "Fusion+")]
 fus <- fus[!duplicated(Sample_ID)]
 
-## ---- 2. 读入临床 ----------------------------------------------------
+## ---- 2. clinical -----------------------------------------------------------
 files <- list.files(file.path(data_dir, "Clininfo"),
                     pattern = "^TCGA-.*_info\\.tsv$", full.names = TRUE)
 clin <- rbindlist(lapply(files, function(f) {
   x    <- fread(f)
   keep <- intersect(c("Sample_ID", "OS_Time", "OS_Status", "PFS_Time", "PFS_Status",
-                      "Stage_ajcc",  "Sex", 
-                      "Age", "purity", "ploidy", "cohort"), names(x))
+                      "purity", "ploidy", "cohort"), names(x))
   x[, ..keep]
 }), fill = TRUE)
 clin <- clin[!grepl("NORMAL", cohort)]
 clin[, Sample_ID := substr(as.character(Sample_ID), 1, 15)]
 clin <- clin[!duplicated(Sample_ID)]
 
-## ---- 3. TMB / HRD ---------------------------------------------------
+## ---- 3. TMB / HRD ---------------------------------------------------------
 mc3    <- fread(file.path(data_dir, "mc3.v0.2.8.PUBLIC.xena"))
 silent <- c("Silent", "Intron", "3'UTR", "5'UTR", "3'Flank", "5'Flank",
             "IGR", "RNA", "Splice_Region")
@@ -1336,257 +1314,111 @@ hrd$Sample_ID <- substr(rownames(hrd), 1, 15)
 hrd <- as.data.table(hrd)[, .(Sample_ID, HRD = as.numeric(HRD))]
 hrd <- hrd[!is.na(HRD)][!duplicated(Sample_ID)]
 
-## ---- 4. 合并 + 清洗（清洗必须在筛行之前） ---------------------------
+## ---- 4. merge + coerce ----------------------------------------------------
 d <- Reduce(function(a, b) merge(a, b, by = "Sample_ID", all.x = TRUE),
             list(clin, fus, tmb, hrd))
 d[is.na(fusion), fusion := "Fusion-"]
 d[, fusion := factor(fusion, levels = c("Fusion-", "Fusion+"))]
-
-norm_stage <- function(x) {
-  x <- toupper(trimws(as.character(x)))
-  x[x %in% c("", "NA", "NOT REPORTED", "NOT APPLICABLE", "STAGE X", "UNKNOWN")] <- NA
-  x <- sub("^STAGE\\s*", "", x)
-  x <- sub("[ABC]$", "", x)
-  x[!x %in% c("I", "II", "III", "IV")] <- NA
-  x
-}
-
 d[, `:=`(
-  Stage_chr = norm_stage(Stage_ajcc),
-  Sex_c     = standard_sex(Sex),          # 见下方函数
-  Age       = suppressWarnings(as.numeric(Age)),
-  purity    = suppressWarnings(as.numeric(purity)),
-  ploidy    = suppressWarnings(as.numeric(ploidy)),
-  OS_Time   = suppressWarnings(as.numeric(OS_Time)),
-  PFS_Time  = suppressWarnings(as.numeric(PFS_Time)),
-  OS_Status = suppressWarnings(as.integer(OS_Status)),
-  PFS_Status= suppressWarnings(as.integer(PFS_Status))
+  purity     = suppressWarnings(as.numeric(purity)),
+  ploidy     = suppressWarnings(as.numeric(ploidy)),
+  TMB        = suppressWarnings(as.numeric(TMB)),
+  HRD        = suppressWarnings(as.numeric(HRD)),
+  OS_Time    = suppressWarnings(as.numeric(OS_Time)),
+  PFS_Time   = suppressWarnings(as.numeric(PFS_Time)),
+  OS_Status  = suppressWarnings(as.integer(OS_Status)),
+  PFS_Status = suppressWarnings(as.integer(PFS_Status))
 )]
-d[, `:=`(Age60 = as.integer(Age >= 60))]
 
-## ---- 5. 分析集：OS / PFS 各自固定 -----------------------------------
-req_os  <- c("OS_Time",  "OS_Status",  "Stage_chr",  "Sex_c")
-req_pfs <- c("PFS_Time", "PFS_Status", "Stage_chr",  "Sex_c")
-if (any(c("Age", "purity", "ploidy") %in% REQ_EXTRA))
-  req_os <- c(req_os, "Age", "purity", "ploidy")[c(TRUE, TRUE, TRUE, TRUE, 
-                                                   c("Age","purity","ploidy") %in% REQ_EXTRA)]
+## ---- 5. analysis sets -----------------------------------------------------
+d_os  <- d[!is.na(OS_Time)  & !is.na(OS_Status)]
+d_pfs <- d[!is.na(PFS_Time) & !is.na(PFS_Status)]
 
-d_os  <- d[complete.cases(d[, ..req_os])] |>
-  filter(!is.na(OS_Time), !is.na(OS_Status),
-         !is.na(PFS_Time), !is.na(PFS_Status))
-d_pfs <- d[complete.cases(d[, ..req_pfs])] |>
-  filter(!is.na(OS_Time), !is.na(OS_Status),
-         !is.na(PFS_Time), !is.na(PFS_Status))
-
-## 因子水平：必须在筛行之后设，否则会留下空水平
-mk_fac <- function(dt) {
-  dt[, `:=`(
-    Stage = factor(Stage_chr, levels = c("I", "II", "III", "IV")),
-    Sex   = factor(Sex_c, levels = c("Female", "Male"))
-  )][]
-}
-d_os  <- mk_fac(d_os);  d_pfs <- mk_fac(d_pfs)
-
-## 逐步校正的共同集：所有 SEQ 里出现过的协变量都要齐
-## 注意：必须取 SEQ$covs 这一列；unlist(SEQ) 会把 model/grp 两个因子列
-##       一并摊平（因子变成整数码），得到 "1","2",... 这种列名而报错。
 seq_vars  <- unique(unlist(SEQ$covs))
-stopifnot(length(seq_vars) > 0,
-          all(seq_vars %in% names(d_os)),
-          all(seq_vars %in% names(d_pfs)))
 d_seq_os  <- d_os[ complete.cases(d_os[,  ..seq_vars])]
 d_seq_pfs <- d_pfs[complete.cases(d_pfs[, ..seq_vars])]
+cat(sprintf("analysis set: OS n=%d (events %d), PFS n=%d (events %d)\n",
+            nrow(d_seq_os),  sum(d_seq_os$OS_Status),
+            nrow(d_seq_pfs), sum(d_seq_pfs$PFS_Status)))
 
-## ---- 6. 逐步校正模型（F / G） ---------------------------------------
-run_seq <- function(dat, timevar, statvar, title, file, drop_cohort = NULL) {
-  x0 <- copy(dat)
-  if (!is.null(drop_cohort)) x0 <- x0[!cohort %in% drop_cohort]
-  
+## ---- 6. cumulative models -------------------------------------------------
+run_seq <- function(dat, timevar, statvar, title, file) {
   rows <- lapply(seq_len(nrow(SEQ)), function(i) {
     covs <- SEQ$covs[[i]]
     rhs  <- paste(c("fusion", covs, "strata(cohort)"), collapse = " + ")
     f    <- as.formula(paste0("Surv(", timevar, ", ", statvar, ") ~ ", rhs))
-    fit  <- try(coxph(f, data = x0), silent = TRUE)
-    if (inherits(fit, "try-error")) return(NULL)
+    fit  <- try(coxph(f, data = dat), silent = TRUE)
+    if (inherits(fit, "try-error")) {
+      warning(paste("model failed:", file, SEQ$model[i])); return(NULL)
+    }
     cf <- coef(fit)
-    if (!"fusionFusion+" %in% names(cf)) return(NULL)
-    b  <- cf[["fusionFusion+"]]
-    v  <- vcov(fit)["fusionFusion+", "fusionFusion+"]
-    z  <- b / sqrt(v)                                   # ← 补上
+    if (!"fusionFusion+" %in% names(cf)) {
+      warning(paste("no fusion term:", file, SEQ$model[i])); return(NULL)
+    }
+    b <- cf[["fusionFusion+"]]
+    v <- vcov(fit)["fusionFusion+", "fusionFusion+"]
+    z <- b / sqrt(v)
     data.table(model = SEQ$model[i], grp = SEQ$grp[i],
                n = fit$n, events = fit$nevent,
                HR = exp(b),
                lo = exp(b - 1.96 * sqrt(v)),
                hi = exp(b + 1.96 * sqrt(v)),
-               P  = 2 * pnorm(-abs(z)))                 # ← 只留一个 )
+               P  = 2 * pnorm(-abs(z)))
   })
   S <- rbindlist(rows)
-  fp <- function(x) ifelse(x < 0.001, "<0.001", sprintf("%.3f", x))
-  S[, lab := paste0("P = ", fp(P))]
-  
+  S[, lab := ifelse(P < 0.001, "P < 0.001", sprintf("P = %.3f", P))]
   S[, model := factor(model, levels = rev(as.character(SEQ$model)))]
-  save_tab(S, file)
-  
+
   p <- ggplot(S, aes(HR, model, colour = grp)) +
     geom_vline(xintercept = 1, linetype = "dashed", colour = "grey45") +
     geom_errorbarh(aes(xmin = lo, xmax = hi), height = .18, linewidth = .7) +
     geom_point(size = 2.6) +
     scale_colour_manual(values = GRP_COL, name = "Adjusted for", drop = FALSE) +
+    geom_text(aes(x = 1.82, label = lab), hjust = 0, vjust = 0.5,
+              size = 5, colour = "grey20", show.legend = FALSE) +
+    scale_x_log10(breaks = c(0, 0.5, 1, 1.5, 2),
+                  labels = label_number(accuracy = 0.01, drop0trailing = TRUE)) +
+    coord_cartesian(xlim = c(0.4, 2.5)) +
     labs(x = "Fusion+ vs Fusion- hazard ratio", y = NULL, title = title) +
     theme_bw(base_size = 20) +
-    geom_text(aes(x = hi, label = lab), hjust = -0.12, vjust = 0.5,
-              size = 5, colour = "grey20", show.legend = FALSE) +
-    ## 对称轴：0.05 – 20（以 HR = 1 为中心）
-    scale_x_log10(breaks = c(0.1, 0.5, 1, 2),
-                  labels = scales::label_number(accuracy = 0.01, drop0trailing = TRUE),
-                  expand = expansion(mult = c(0.01, 0.01))) +
-    coord_cartesian(xlim = c(1/2, 2)) +
     theme(legend.position = "right",
           legend.key = element_blank(),
           axis.text.x      = element_text(size = 20, hjust = 1),
           axis.text.y      = element_text(size = 20),
-          plot.title       = element_text(size = 25, face = "bold", hjust = 0.5),
+          plot.title       = element_text(size = 23, face = "bold", hjust = 0.5),
           panel.grid.minor = element_blank())
   ggsave(file.path(out_dir, paste0(file, ".pdf")), p, width = 12, height = 6, dpi = 600)
   ggsave(file.path(out_dir, paste0(file, ".png")), p, width = 12, height = 6, dpi = 600)
   S
 }
-mods <- c(TMB = "TMB", HRD = "HRD", ploidy = "ploidy", purity = "purity",
-          Stage = "Stage", Age60 = "Age60")
-mods <- mods[sapply(mods, function(m) sum(!is.na(d_os[[m]])) > 300)]
-
-make_mod <- function(dt, m) {
-  x <- dt[[m]]
-  switch(m,
-         "Stage"    = factor(x, levels = c("I","II","III","IV")),
-         "Age60"    = factor(x, levels = c(0,1), labels = c("<60", ">=60")),
-         { q <- quantile(x, c(1/3, 2/3), na.rm = TRUE)
-         cut(x, c(-Inf, q, Inf), labels = c("low","mid","high")) })
-}
 
 S_os  <- run_seq(d_seq_os,  "OS_Time",  "OS_Status",
-                 "TCGA: Fusion status and OS after sequential adjustment",                     
-                 "Figure4F")
+                 "TCGA: fusion-call status and OS, cumulative adjustment", "Figure4F")
 S_pfs <- run_seq(d_seq_pfs, "PFS_Time", "PFS_Status",
-                 "TCGA: Fusion status and PFS after sequential adjustment",
-                 "Figure4G")
+                 "TCGA: fusion-call status and PFS, cumulative adjustment", "Figure4G")
 
 ## Figure 4H / 4I  —— fusion × modifier 交互（LRT）与层内效应
-suppressPackageStartupMessages({
-  library(data.table); library(survival); library(ggplot2)
-})
+ods <- c(purity = "purity", ploidy = "ploidy", TMB = "TMB", HRD = "HRD")
+mods <- mods[sapply(mods, function(m) sum(!is.na(d[[m]])) > 300)]
+stopifnot(length(mods) > 0)
 
-data_dir <- "C:/Users/97245/Nutstore/1/ShinyIO协作组/IO-GeneFusion/BMC Medicine-R3/数据"
-out_dir  <- Sys.getenv("FIG4HI_OUT",
-                       unset = "C:/Users/97245/Nutstore/1/ShinyIO协作组/IO-GeneFusion/BMC Medicine-R3/图和附图/Figure4")
-dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
-
-## ---- 1. 融合 --------------------------------------------------------
-mf  <- fread(file.path(data_dir, "metafusion_calls.star.tsv"))
-fus <- mf[sample_type %in% c("Tumor", "Tumor_Blood"),
-          .(n_calls = uniqueN(Fusion_ID)), by = Sample_ID]
-fus[, `:=`(Sample_ID = substr(Sample_ID, 1, 15), fusion = "Fusion+")]
-fus <- fus[!duplicated(Sample_ID)]
-
-## ---- 2. 临床 --------------------------------------------------------
-files <- list.files(file.path(data_dir, "Clininfo"),
-                    pattern = "^TCGA-.*_info\\.tsv$", full.names = TRUE)
-clin <- rbindlist(lapply(files, function(f) {
-  x    <- fread(f)
-  keep <- intersect(c("Sample_ID", "OS_Time", "OS_Status", "PFS_Time", "PFS_Status",
-                      "Stage_ajcc", "Sex", "Age", "purity", "ploidy", "cohort"), names(x))
-  x[, ..keep]
-}), fill = TRUE)
-clin <- clin[!grepl("NORMAL", cohort)]
-clin[, Sample_ID := substr(as.character(Sample_ID), 1, 15)]
-clin <- clin[!duplicated(Sample_ID)] |>
-  filter(!is.na(OS_Time), !is.na(OS_Status),
-         !is.na(PFS_Time), !is.na(PFS_Status))
-
-## ---- 3. TMB / HRD ---------------------------------------------------
-mc3    <- fread(file.path(data_dir, "mc3.v0.2.8.PUBLIC.xena"))
-silent <- c("Silent", "Intron", "3'UTR", "5'UTR", "3'Flank", "5'Flank",
-            "IGR", "RNA", "Splice_Region")
-tmb <- mc3[!effect %in% silent, .(n_mut = .N), by = .(sample)]
-setnames(tmb, "sample", "Sample_ID")
-tmb[, `:=`(Sample_ID = substr(Sample_ID, 1, 15), TMB = n_mut / 38)]
-tmb <- tmb[!duplicated(Sample_ID), .(Sample_ID, TMB)]
-
-hrd_raw <- fread(file.path(data_dir, "TCGA.HRD_withSampleID.txt"))
-hrd     <- as.data.frame(t(hrd_raw[, -1]), stringsAsFactors = FALSE)
-colnames(hrd) <- hrd_raw[[1]]
-hrd$Sample_ID <- substr(rownames(hrd), 1, 15)
-hrd <- as.data.table(hrd)[, .(Sample_ID, HRD = as.numeric(HRD))]
-hrd <- hrd[!is.na(HRD)][!duplicated(Sample_ID)]
-
-## ---- 4. 合并 --------------------------------------------------------
-d <- Reduce(function(a, b) merge(a, b, by = "Sample_ID", all.x = TRUE),
-            list(clin, fus, tmb, hrd))
-d[is.na(fusion), fusion := "Fusion-"]
-
-d[, fusion := factor(fusion, levels = c("Fusion-", "Fusion+"))]
-
-## [FIX 2] 原始 Stage_ajcc 有大小写/空格差异，先规范化再抽数字
-stage_num <- function(x) {
-  x   <- toupper(trimws(as.character(x)))
-  out <- rep(NA_integer_, length(x))
-  out[grepl("\\bIV\\b",  x)] <- 4L
-  out[grepl("\\bIII\\b", x)] <- 3L
-  out[grepl("\\bII\\b",  x)] <- 2L
-  out[is.na(out) & grepl("\\bI\\b", x)] <- 1L
-  out
+## 二分位（median split）：low = <= 中位数，high = > 中位数
+## 中位数并列时 cut() 不会报错（只有断点重复才报错），但仍做一次退化检查
+bins <- function(x) {
+  q <- median(x, na.rm = TRUE)
+  if (!is.finite(q) || length(unique(x[!is.na(x) & x != q])) == 0)
+    stop("modifier 无法二分")
+  cut(x, c(-Inf, q, Inf), labels = c("low", "high"))
 }
 
-## [FIX 3] purity / ploidy 显式转数值，否则一旦读成字符，quantile() 直接报错
-standard_sex <- function(x) {
-  x <- toupper(trimws(as.character(x)))
-  x[x %in% c("M", "MALE")]   <- "Male"
-  x[x %in% c("F", "FEMALE")] <- "Female"
-  x[!x %in% c("Male", "Female")] <- NA_character_
-  x
-}
-d[, `:=`(Age      = suppressWarnings(as.numeric(Age)),
-         purity   = suppressWarnings(as.numeric(purity)),
-         ploidy   = suppressWarnings(as.numeric(ploidy)),
-         Sex_c    = standard_sex(Sex),
-         Stage    = stage_num(Stage_ajcc),
-         OS_Time  = suppressWarnings(as.numeric(OS_Time)),
-         OS_Status  = suppressWarnings(as.integer(OS_Status)),
-         PFS_Time   = suppressWarnings(as.numeric(PFS_Time)),
-         PFS_Status = suppressWarnings(as.integer(PFS_Status)))]
-d[, `:=`(Age60 = as.integer(Age >= 60))]
-
+make_mod <- function(x, m) bins(x)
 
 UNIFY <- TRUE
 if (UNIFY) {
-  sv <- c("TMB", "purity", "ploidy", "HRD", "Sex_c", "Age60", "Stage")
+  sv <- c("TMB", "purity", "ploidy", "HRD")
   d  <- d[complete.cases(d[, ..sv])]
 }
 
-## ---- 5. 修饰变量：按指定顺序 7 个，分面顺序即此顺序 ---------------
-mods <- c(Stage = "Stage", Sex = "Sex_c", Age = "Age60",
-          purity = "purity", ploidy = "ploidy", TMB = "TMB", HRD = "HRD")
-mods <- mods[sapply(mods, function(m) sum(!is.na(d[[m]])) > 300)]
-
-## [FIX 4] tertile 断点可能并列（purity/ploidy 大量重复值），
-##         cut() 遇到非唯一断点会直接 error。这里先去重，退化时用中位数二分。
-tertile <- function(x) {
-  q <- unique(as.numeric(quantile(x, c(1/3, 2/3), na.rm = TRUE)))
-  if (length(q) == 2) return(cut(x, c(-Inf, q, Inf), labels = c("low", "mid", "high")))
-  q <- unique(as.numeric(quantile(x, 1/2, na.rm = TRUE)))
-  if (length(q) == 1) return(cut(x, c(-Inf, q, Inf), labels = c("low", "high")))
-  stop("modifier 无法分组")
-}
-
-make_mod <- function(x, m) {
-  switch(m,
-         "Stage"    = factor(x, levels = 1:4, labels = c("I", "II", "III", "IV")),
-         "Age60"    = factor(x, levels = c(0, 1), labels = c("<60", ">=60")),
-         "Sex_c"    = factor(x, levels = c("Female", "Male")),
-         tertile(x))
-}
-
-## ---- 6. 交互模型 ----------------------------------------------------
 fit_interaction <- function(dd, timevar, statvar, mvar = "Mf") {
   f0 <- as.formula(paste0("Surv(", timevar, ", ", statvar, ") ~ fusion + ",  mvar, " + strata(cohort)"))
   f1 <- as.formula(paste0("Surv(", timevar, ", ", statvar, ") ~ fusion * ", mvar, " + strata(cohort)"))
@@ -1597,7 +1429,6 @@ fit_interaction <- function(dd, timevar, statvar, mvar = "Mf") {
   Df <- a[["Df"]][nrow(a)]
   b  <- coef(m1); V <- vcov(m1)
   base <- "fusionFusion+"
-  ## [FIX 5] 系数没对上就别静默返回 NULL，直接报出来
   if (!base %in% names(b))
     stop("找不到系数 ", base, "；现有：", paste(names(b), collapse = ", "))
   lv   <- levels(dd[[mvar]])
@@ -1617,11 +1448,9 @@ fit_interaction <- function(dd, timevar, statvar, mvar = "Mf") {
 }
 
 run_panel <- function(dat, timevar, statvar, title, file, drop_cohort = NULL,
-                      w = 15, h = 10) {
+                      w = 15, h = 9) {
   x0 <- copy(dat)
   if (!is.null(drop_cohort)) x0 <- x0[!cohort %in% drop_cohort]
-  
-  ## 只去掉时间/状态缺失与 cohort 缺失，保留 time = 0（coxph 接受 0，不报错）
   x0 <- x0[!is.na(get(timevar)) & !is.na(get(statvar)) &
              get(timevar) >= 0 & !is.na(cohort)]
   
@@ -1634,50 +1463,45 @@ run_panel <- function(dat, timevar, statvar, title, file, drop_cohort = NULL,
     tab[, n_used := nrow(dd)]
     tab
   }), fill = TRUE)
+  
   tab <- flow
   tab[, dropped_mod_na := nrow(x0) - n_used, by = mod]
   qtab <- unique(tab[, .(mod, P_int)])
   qtab[, q_int := p.adjust(P_int, method = "BH", n = sum(!is.na(P_int)))]
   tab[qtab, q_int := i.q_int, on = "mod"]
-  lab_map <- c(Stage = "Stage", Sex_c = "Sex",
-               Age60 = "Age", purity = "Tumor Purity", ploidy = "Ploidy",
+  
+  lab_map <- c(purity = "Tumor Purity", ploidy = "Ploidy",
                TMB = "TMB", HRD = "HRD score")
   tab[, modlab := factor(lab_map[mod], levels = unname(lab_map[mods]))]
   tab[, ev_model := sum(events), by = mod]
-  tab[, lvl := factor(as.character(lvl),
-                      levels = c("low", "mid", "high",
-                                 "Female", "Male", "<60", ">=60",
-                                 "I", "II", "III", "IV"))]
+  tab[, lvl := factor(as.character(lvl), levels = c("low", "high"))]
   
   tab[, p_lab := ifelse(is.na(P_int), "= NA",
                         ifelse(P_int < 0.001, "< 0.001", sprintf("= %.2g", P_int)))]
   tab[, q_lab := ifelse(is.na(q_int), "= NA",
                         ifelse(q_int < 0.001, "< 0.001", sprintf("= %.2g", q_int)))]
-  grp_lab <- c(Stage = "4 levels", Sex_c = "2 groups", Age60 = "2 groups",
-               purity = "tertiles", ploidy = "tertiles",
-               TMB = "tertiles", HRD = "tertiles")
-  tab[, strip := sprintf("%s\nP(int) %s\nq(int) %s (%s)",
-                         modlab, p_lab, q_lab, grp_lab[mod])]
+  ## strip 只放 3 行短标签，否则 4 栏并排时文字会被裁掉；
+  ## "median split" 放进 caption
+  tab[, strip := sprintf("%s\nP(int) %s\nq(int) %s", modlab, p_lab, q_lab)]
   tab[, strip := factor(strip, levels = unique(strip[order(modlab)]))]
   
   ncol_f <- min(4, length(unique(tab$mod)))
-  nm <- unique(tab$n_model); ev <- unique(tab$ev_model)
   pH <- ggplot(tab, aes(x = HR, y = lvl)) +
     geom_vline(xintercept = 1, linetype = "dashed", colour = "grey45") +
     geom_errorbar(aes(xmin = lo, xmax = hi), orientation = "y",
                   width = 0.18, linewidth = 0.7) +
     geom_point(size = 2.8, colour = "grey15") +
     facet_wrap(~ strip, ncol = ncol_f, scales = "free_y") +
-    ## 对称轴：0.05 – 20（以 HR = 1 为中心）
     scale_x_log10(breaks = c(0.1, 0.2, 0.5, 1, 2, 5),
                   labels = scales::label_number(accuracy = 0.01, drop0trailing = TRUE),
                   expand = expansion(mult = c(0.01, 0.01))) +
     coord_cartesian(xlim = c(1/5, 5)) +
-    labs(x = "Fusion+ vs Fusion- hazard ratio within stratum", y = NULL, title = title) +
+    labs(x = "Fusion+ vs Fusion- hazard ratio within stratum", y = NULL, title = title,
+         caption = "All modifiers were dichotomized at the median (low vs high); q = BH-adjusted P(int).") +
     theme_bw(base_size = 20) +
     theme(panel.grid.minor = element_blank(),
           strip.background = element_rect(fill = "grey94", colour = NA),
-          strip.text   = element_text(size = 18, face = "bold"),
+          strip.text   = element_text(size = 17, face = "bold"),
           axis.title.x  = element_text(size = 20, face = "bold"),
           axis.title.y  = element_text(size = 20, face = "bold"),
           plot.title   = element_text(size = 25, face = "bold"),
@@ -1695,8 +1519,9 @@ run_panel <- function(dat, timevar, statvar, title, file, drop_cohort = NULL,
 }
 
 pH_os  <- run_panel(d, "OS_Time",  "OS_Status",
-                    "P(interaction): likelihood-ratio test of the fusion status × modifier interaction in OS",
+                    "P(interaction): likelihood-ratio test of the fusion status x modifier interaction in OS",
                     "Figure4H")
 pH_pfs <- run_panel(d, "PFS_Time", "PFS_Status",
-                    "P(interaction): likelihood-ratio test of the fusion status × modifier interaction in PFS",
+                    "P(interaction): likelihood-ratio test of the fusion status x modifier interaction in PFS",
                     "Figure4I")
+cat("\nDONE ->", out_dir, "\n")
