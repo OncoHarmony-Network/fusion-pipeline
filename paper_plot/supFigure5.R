@@ -2,7 +2,7 @@ suppressPackageStartupMessages({
   library(data.table); library(dplyr); library(tidyr); library(ggplot2)
   library(patchwork); library(swimplot); library(ggnewscale); library(scales); library(forcats)
 })
-
+set.seed(2024)
 ## ---- 0. 路径 --------------------------------------------------------------
 file_meta   <- "C:/Users/97245/Nutstore/1/ShinyIO协作组/IO-GeneFusion/BMC Medicine-R3/数据/metafusion_calls.star.tsv"
 clin_dir    <- "C:/Users/97245/Nutstore/1/ShinyIO协作组/IO-GeneFusion/BMC Medicine-R3/数据/Clininfo/"
@@ -161,6 +161,12 @@ tab <- tab |>
          Time = as.character(Time),
          cohort = as.character(cohort))
 #supFigure5B
+DROP_GENES <- c(
+  "AL031432.2", "AL669831.1", "AC123912.3",   # pseudogene
+  "HBA1", "HBA2", "HBB", "HBG1",              # hemoglobin
+  "ACTB", "RPS27",                            # housekeeping
+  "AL645608.2", "AL645608.6"                  # lncRNA
+)
 dB0 <- tab |>
   filter(Time == WINDOW_B, cohort == COHORT_B) |>
   mutate(
@@ -170,12 +176,7 @@ dB0 <- tab |>
     lab  = ifelse(!is.na(p) & p < 0.05, fmt_p2(p), "")
   ) |>
   filter(!Gene %in% DROP_GENES )
-DROP_GENES <- c(
-  "AL031432.2", "AL669831.1", "AC123912.3",   # pseudogene
-  "HBA1", "HBA2", "HBB", "HBG1",              # hemoglobin
-  "ACTB", "RPS27",                            # housekeeping
-  "AL645608.2", "AL645608.6"                  # lncRNA
-)
+
 
 IRAE_ORDER <- c("ALL", setdiff(sort(unique(dB0$irAE)), "ALL"))
 dB0 <- dB0 |> mutate(irAE = factor(irAE, levels = IRAE_ORDER))
@@ -208,7 +209,7 @@ pB <- ggplot(dB0, aes(irAE, row_id, fill = l2or)) +
   labs(x = NULL, y = NULL,
        title = paste0("Fusion partner genes versus irAE in PRJNA795330\n",
                       "(pre-treatment samples)"),
-       caption = paste0("Ten genes of four classes were excluded a priori; source data in sTable 7."))  +
+       caption = paste0("Eleven genes from four classes were omitted from the plot only;\nAll were retained in the statistical analysis and multiple-testing correction;\nSource data in Table S7."))  +
   theme_minimal(base_size = 7.5) +
   theme(panel.grid = element_blank(),
         axis.text.x = element_text(angle = 45, hjust = 1),
@@ -300,9 +301,9 @@ dD_p <- dD |>
          x = Sample_type) 
 
 dD$irAE_type <- factor(dD$irAE_type, levels = c("Any", IRAE_TYPES))
-Y_TOP <- 68     # 轴上限
-Y_P   <- 65      # P 值标签基线（vjust = 1，向下排）
-Y_KN  <- 60      # k/n 标签基线（vjust = 0，向上排）
+Y_TOP <- 75    # 轴上限
+Y_P   <- 71      # P 值标签基线（vjust = 1，向下排）
+Y_KN  <- 62      # k/n 标签基线（vjust = 0，向上排）
 
 pD <- ggplot(dD, aes(Sample_type, pct, fill = status)) +
   geom_col(position = position_dodge(.78), width = .72,
@@ -311,15 +312,15 @@ pD <- ggplot(dD, aes(Sample_type, pct, fill = status)) +
                 position = position_dodge(.78), width = .18,
                 linewidth = .28, colour = "grey25") +
   geom_text(aes(label = sprintf("%d/%d", k, n), y = Y_KN),
-            position = position_dodge(.78), vjust = 0, size = 1.8,
+            position = position_dodge(.78), vjust = 0, size = 1.6,
             show.legend = FALSE) +
   geom_text(data = dD_p, aes(x = x, y = Y_P, label = lab),
-            inherit.aes = FALSE, vjust = 1, size = 1.7) +
+            inherit.aes = FALSE, vjust = 1, size = 1.6) +
   facet_wrap(~ irAE_type, nrow = 2) +
   scale_fill_manual(values = c(yes = "#DD5F60", no = "#8fb8d8"),
                     labels = c(yes = "irAE+", no = "irAE-"), name = NULL) +
   coord_cartesian(ylim = c(0, Y_TOP), expand = FALSE) +
-  scale_y_continuous(breaks = seq(0, 60, by = 20)) +
+  scale_y_continuous(breaks = seq(0, 70, by = 20)) +
   labs(x = NULL, y = "Fusion detection rate (%)",
        title = "Fusion detection rate by sample type and irAE status (PRJNA795330)",
        subtitle = "Bars: proportion of patients with >=1 fusion; whiskers: Clopper-Pearson 95% CI; P: Fisher exact, irAE+ vs irAE- within sample type") +
@@ -444,7 +445,7 @@ ggsave(file.path(out_dir, "FigureS5_E.png"), pE, width = 4.4, height = 3.2, dpi 
 
 ## ---- 8. 预览拼图 ----------------------------------------------------------
 top  <- pB + pC + plot_layout(widths = c(3, 1.4))
-prev <- top / pD  / pE
+prev <- (top / pD + plot_layout(widths = c(1,1.2))) / pE
 prev
 ggsave(file.path(out_dir, "FigureS5_BCD_E.pdf"), prev,
        width = 8, height = 10)
